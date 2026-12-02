@@ -31,7 +31,7 @@ struct Params {
     total_cells: u32,
     ///Pa
     atmos_p: f32,
-    ///Celcius
+    ///Celsius
     atmos_T: f32,
     #[shader(size(runtime))]
     pipes: Box<[Pipe]>,
@@ -60,7 +60,15 @@ struct CellData {
     q1: f32,
     q2: f32,
     q3: f32,
-    radius: f32,
+    ///meters
+    outer_diameter: f32,
+    ///meters
+    wall_thickness: f32,
+    ///Kelvin, held as wall_T + wall_T_low: the wall changes by less than an f32 rounding step
+    ///each cycle, so wall_T sits on a 1/1024 K grid and wall_T_low holds the remainder
+    ///(see add_to_wall in the shader)
+    wall_T: f32,
+    wall_T_low: f32,
     pipe_id: u32,
 }
 
@@ -69,8 +77,35 @@ enum Boundary {
     Transmissive,
     ///2
     Closed,
-    ///3
-    Exhaust
+    ///3: flat pipe end open to atmosphere, with both outflow and inflow
+    FlatEnd
+}
+
+///Pipe wall material. Properties are at 300 K (Incropera, Fundamentals of Heat and Mass Transfer, table A.1)
+enum Material {
+    ///Plain carbon steel
+    MildSteel,
+    ///AISI 304 stainless steel
+    StainlessSteel304,
+    Custom {
+        ///kg/m^3
+        density: f32,
+        ///J/(kg K)
+        specific_heat: f32,
+        ///W/(m K)
+        conductivity: f32,
+    },
+}
+
+impl Material {
+    ///Returns density in kg/m^3, specific heat in J/(kg K) and thermal conductivity in W/(m K)
+    fn properties(&self) -> (f32, f32, f32) {
+        match *self {
+            Material::MildSteel => (7854.0, 434.0, 60.5),
+            Material::StainlessSteel304 => (7900.0, 477.0, 14.9),
+            Material::Custom { density, specific_heat, conductivity } => (density, specific_heat, conductivity),
+        }
+    }
 }
 
 #[derive(ShaderType, Clone, Default)]
@@ -83,19 +118,45 @@ struct Pipe {
     ///density, velocity, pressure
     left_init_state: Vec3,
     ///meters
-    radius: f32,
+    outer_diameter: f32,
     ///density, velocity, pressure
     right_init_state: Vec3,
     start_index: u32,
-    boundaries: [u32; 2]
+    boundaries: [u32; 2],
+    ///Equivalent sand-grain roughness, meters
+    roughness: f32,
+    ///Haaland's (K/(3.7D))^1.11, precomputed
+    roughness_term: f32,
+    ///meters
+    wall_thickness: f32,
+    ///meters
+    inner_diameter: f32,
+    ///Outer surface emissivity, 0 to 1
+    emissivity: f32,
+    ///Initial wall temperature, Kelvin
+    wall_init_T: f32,
+    ///Wall heat capacity per meter of pipe, rho c A_wall, J/(m K)
+    wall_capacity: f32,
+    ///Wall axial conductance, k A_wall, W m/K
+    wall_conductance: f32,
+    ///Inner diameter over pipe length, for Gnielinski's laminar Nusselt number
+    d_over_L: f32,
+    ///Gnielinski's entrance factor 1 + (d/L)^(2/3)
+    entrance_factor: f32,
 }
 
 impl Pipe {
-    ///Creates a new Pipe instance; length and radius are in meters
+    ///Creates a new Pipe instance. Lengths are in meters (roughness is equivalent sand-grain roughness)
+    ///and the initial wall temperature is in Kelvin
     fn new(
-        radius: f32,
+        outer_diameter: f32,
+        wall_thickness: f32,
         cell_count: u32,
         length: f32,
+        roughness: f32,
+        material: Material,
+        emissivity: f32,
+        wall_T: f32,
         start_index: u32,
         left_init_state: Vec3,
         right_init_state: Vec3,
@@ -105,22 +166,38 @@ impl Pipe {
         let left = match left_boundary {
             Boundary::Transmissive => 1,
             Boundary::Closed => 2,
-            Boundary::Exhaust => 3
+            Boundary::FlatEnd => 3
         };
         let right = match right_boundary {
             Boundary::Transmissive => 1,
             Boundary::Closed => 2,
-            Boundary::Exhaust => 3
+            Boundary::FlatEnd => 3
         };
+        let inner_diameter = outer_diameter - 2.0 * wall_thickness;
+        let wall_area = std::f32::consts::PI / 4.0 * (outer_diameter * outer_diameter - inner_diameter * inner_diameter);
+        let (density, specific_heat, conductivity) = material.properties();
+        let d_over_L = inner_diameter / length;
         Self {
             cell_count,
             length,
             dx: length / cell_count as f32,
-            radius,
+            outer_diameter,
             left_init_state,
             right_init_state,
             start_index,
-            boundaries: [left, right]
+            boundaries: [left, right],
+            roughness,
+            //Haaland 1983, eq. (5)
+            roughness_term: (roughness / (3.7 * inner_diameter)).powf(1.11),
+            wall_thickness,
+            inner_diameter,
+            emissivity,
+            wall_init_T: wall_T,
+            wall_capacity: density * specific_heat * wall_area,
+            wall_conductance: conductivity * wall_area,
+            d_over_L,
+            //Gnielinski 2013, eq. (2)
+            entrance_factor: 1.0 + d_over_L.powf(2.0 / 3.0),
         }
     }
 }
@@ -131,11 +208,18 @@ struct PipeStore {
 }
 
 impl PipeStore {
+    ///Adds a pipe. Diameters, thickness, length and roughness (equivalent sand-grain) are in meters,
+    ///emissivity is 0 to 1 and the initial wall temperature is in Kelvin
     fn add_pipe(
         &mut self,
-        radius: f32,
+        outer_diameter: f32,
+        wall_thickness: f32,
         cell_count: u32,
         length: f32,
+        roughness: f32,
+        material: Material,
+        emissivity: f32,
+        wall_T: f32,
         left_init_state: Vec3,
         right_init_state: Vec3,
         left_boundary: Boundary,
@@ -143,9 +227,14 @@ impl PipeStore {
     ) {
         let start_index = self.total_cells;
         self.pipes.push(Pipe::new(
-            radius,
+            outer_diameter,
+            wall_thickness,
             cell_count,
             length,
+            roughness,
+            material,
+            emissivity,
+            wall_T,
             start_index,
             left_init_state,
             right_init_state,
@@ -167,11 +256,17 @@ impl Default for PipeStore {
 
 fn main() {
     let mut pipe_store = PipeStore::default();
-    //add sod's problem pipe in different resolutions; left is sea-level air, in kg/m^3, m/s and Pa, with Sod's 8:1 density and 10:1 pressure ratios
+    //add sod's problem pipe in different resolutions, with wall friction and heat transfer; left is sea-level air, in kg/m^3, m/s and Pa, with Sod's 8:1 density and 10:1 pressure ratios.
+    //Mild steel tube, 23 mm outside and 1.5 mm wall (20 mm bore), oxidised surface, wall at 20 C
     pipe_store.add_pipe(
-        1.0 / 100.0,
+        0.023,
+        0.0015,
         5000,
         1.0,
+        0.045e-3, //commercial steel
+        Material::MildSteel,
+        0.8,
+        293.15,
         Vec3::new(1.225, 0.0, 101325.0),
         Vec3::new(0.153125, 0.0, 10132.5),
         Boundary::Transmissive,
@@ -179,9 +274,14 @@ fn main() {
     );
 
     pipe_store.add_pipe(
-        1.0 / 100.0,
+        0.023,
+        0.0015,
         2500,
         1.0,
+        0.045e-3, //commercial steel
+        Material::MildSteel,
+        0.8,
+        293.15,
         Vec3::new(1.225, 0.0, 101325.0),
         Vec3::new(0.153125, 0.0, 10132.5),
         Boundary::Transmissive,
@@ -189,9 +289,14 @@ fn main() {
     );
 
     pipe_store.add_pipe(
-        1.0 / 100.0,
+        0.023,
+        0.0015,
         1000,
         1.0,
+        0.045e-3, //commercial steel
+        Material::MildSteel,
+        0.8,
+        293.15,
         Vec3::new(1.225, 0.0, 101325.0),
         Vec3::new(0.153125, 0.0, 10132.5),
         Boundary::Transmissive,
