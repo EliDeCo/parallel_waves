@@ -12,8 +12,10 @@ const COURANT: f32 = 0.9;
 //const REDOX_WG_SIZE: u32 = 256;
 const NUM_REDOX_WG: u32 = 256;
 const T_MAX: f32 = 6.9541e-4; //seconds; matches t = 0.2 in the unitless Sod problem
-const SUBSTEPS: u32 = 10;
+const SUBSTEPS: u32 = 500;
 const GAMMA: f32 = 1.4;
+///Ghost cells at each end of a pipe (the third-order reconstruction reads 2 cells past a face)
+const GHOSTS: u32 = 2;
 
 //name tags
 struct States1;
@@ -51,7 +53,6 @@ struct Decoded {
 #[derive(Resource)]
 struct TimeData {
     done: bool,
-    state_num: usize,
     timer: Instant,
 }
 
@@ -241,7 +242,7 @@ impl PipeStore {
             left_boundary,
             right_boundary
         ));
-        self.total_cells += cell_count + 2; //also include two ghost cells for each pipe
+        self.total_cells += cell_count + 2 * GHOSTS; //also include the ghost cells at both ends
     }
 }
 
@@ -311,9 +312,12 @@ fn main() {
             .pass("decode_pipe", Workgroups::over::<States1>())
             .pass("redox_pass_1", Workgroups::exact(uvec3(NUM_REDOX_WG, 1, 1)))
             .pass("redox_pass_2", Workgroups::exact(uvec3(1, 1, 1)))
-            .pass("update", Workgroups::over::<States1>())
-            //TODO: If apply_boundaries is wasting too many threads, refactor to use full size 64 workgroups
-            .pass("apply_boundaries", Workgroups::exact(uvec3(pipe_store.pipes.len() as u32, 1, 1))); //1 workgroup per pipe
+            //third-order SSP Runge-Kutta: stages 1 and 2 in one pass (u2 into States2), then stage 3 (into States1)
+            .pass("rk_stage_12", Workgroups::over::<States1>())
+            //TODO: If the boundary passes waste too many threads, refactor to use full size 64 workgroups
+            .pass("boundaries_scratch", Workgroups::exact(uvec3(pipe_store.pipes.len() as u32, 1, 1))) //1 workgroup per pipe
+            .pass("rk_stage_3", Workgroups::over::<States1>())
+            .pass("boundaries_state", Workgroups::exact(uvec3(pipe_store.pipes.len() as u32, 1, 1)));
     }
 
     App::new()
@@ -347,7 +351,6 @@ fn main() {
         .register_gpu_buffer::<States1, CellData>(0, 0, pipe_store.total_cells)
         .read_back_gpu_buffer::<States1, CellData>(ReadbackMode::OnRequest)
         .register_gpu_buffer::<States2, CellData>(0, 1, pipe_store.total_cells)
-        .read_back_gpu_buffer::<States2, CellData>(ReadbackMode::OnRequest)
         .register_gpu_buffer::<DecodedBuffer, Decoded>(0, 2, pipe_store.total_cells)
         .register_gpu_buffer::<Partials, f32>(0, 3, NUM_REDOX_WG)
         //group 1
@@ -367,7 +370,6 @@ fn main() {
         .add_systems(Update, stop_simulation)
         .insert_resource(TimeData {
             done: false,
-            state_num: 0,
             timer: Instant::now(),
         })
         .run();
@@ -377,24 +379,19 @@ fn main() {
 fn stop_simulation(
     total_time: Res<GpuReadback<TimeBuffer, f32>>,
     states1: Res<GpuReadback<States1, CellData>>,
-    states2: Res<GpuReadback<States2, CellData>>,
     mut time_data: ResMut<TimeData>,
     params: Res<Params>
 ) {
     if time_data.done {
-        if states1.is_changed() || states2.is_changed() {
-            if let Some(data) = match time_data.state_num {
-                1 => states1.latest(),
-                2 => states2.latest(),
-                _ => None,
-            } {
+        if states1.is_changed() {
+            if let Some(data) = states1.latest() {
                 println!("Data retrieved!");
 
                 //pack data into pipes;
                 let mut pipe_data: Vec<Vec<Vec3>> = Vec::new();
                 for pipe in params.pipes.iter() { //don't include ghost cells
-                    let start = pipe.start_index as usize + 1;
-                    let end = pipe.start_index as usize + pipe.cell_count as usize;
+                    let start = (pipe.start_index + GHOSTS) as usize;
+                    let end = start + pipe.cell_count as usize - 1;
                     pipe_data.push(data[start..=end]
                         .iter()
                         .map(|cell| {
@@ -426,13 +423,8 @@ fn stop_simulation(
                 println!("Finished at t = {} seconds in {} cycles", time[0], time[1]);
             }
             time_data.done = true;
-            if time[1] % 2.0 == 0.0 {
-                time_data.state_num = 1;
-                states1.request();
-            } else {
-                time_data.state_num = 2;
-                states2.request();
-            }
+            //the solution is always in States1 between steps
+            states1.request();
         }
     }
 }

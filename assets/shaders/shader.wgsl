@@ -49,6 +49,15 @@ const STEFAN_BOLTZMANN: f32 = 5.670374e-8;
 const CHURCHILL_CHU_PR: f32 = 0.32092244;
 //Steps per Kelvin of the grid the coarse part of a wall temperature sits on (see add_to_wall)
 const WALL_GRID: f32 = 1024.0;
+//LimO3 radius of the asymptotic region for (rho, rho u, E), in units of each variable per meter
+//(Cada 2009, eq. 4.34, with one radius per variable so the indicator works in SI units).
+//Tuned on Sod (SI, 1 m pipe); revisit for engine flow
+const LIMO3_R: vec3f = vec3f(0.03, 2.6, 1583.0);
+//Threads per workgroup in the RK passes, and the cells each rk_stage_12 tile works on: u^n for
+//[s - 4, s + 67], u1 for [s - 2, s + 65] (69 faces) and u2 for the 64 cells [s, s + 63]
+const TILE_Q: u32 = 72;
+const TILE_U1: u32 = 68;
+const TILE_FACES: u32 = 69;
 
 struct Params {
     courant: f32,
@@ -122,8 +131,9 @@ struct CellData {
     pipe_id: u32
 }
 
-//if step count % 2 == 0, read from states1 and write to states2; otherwise do the opposite
-//first 3 are state values, then the pipe wall
+//states1 holds the solution between steps. Within a step states2 holds the second Runge-Kutta stage
+//u2 and a copy of the walls; the first stage u1 only exists in workgroup memory (see rk_stage_12).
+//First 3 are state values, then the pipe wall. Each pipe has 2 ghost cells at each end
 @group(0) @binding(0) var<storage, read_write> states1: array<CellData>;
 @group(0) @binding(1) var<storage, read_write> states2: array<CellData>;
 @group(0) @binding(2) var<storage, read_write> decoded: array<Decoded>;
@@ -133,8 +143,13 @@ struct CellData {
 
 //Compiler wont allow using 2*REDOX_WG_SIZE here, make sure this matches ALWAYS
 var<workgroup> scratch: array<f32, 256>;
-//compiler won't allow using WG_SIZE + 1 here
-var<workgroup> fluxes: array<vec3f, 65>;
+//face fluxes; compiler won't allow using TILE_FACES here, so keep it matching
+var<workgroup> fluxes: array<vec3f, 69>;
+//rk_stage_12's tile of u^n and u1 (sizes TILE_Q and TILE_U1)
+var<workgroup> tile_q: array<vec3f, 72>;
+var<workgroup> tile_u1: array<vec3f, 68>;
+//dt, loaded once per workgroup so every thread provably sees the same value
+var<workgroup> shared_dt: f32;
 
 @compute @workgroup_size(WG_SIZE)
 fn init(@builtin(global_invocation_id) id: vec3u) {
@@ -143,10 +158,10 @@ fn init(@builtin(global_invocation_id) id: vec3u) {
 
     for (var i: u32 = 0; i < arrayLength(&params.pipes); i++) {
         let pipe = params.pipes[i];
-        if index >= pipe.start_index && index <= (pipe.start_index + pipe.cell_count + 1) {
-            //this cell belongs to this pipe
+        if index >= pipe.start_index && index <= (pipe.start_index + pipe.cell_count + 3) {
+            //this cell belongs to this pipe (2 ghosts each side, so the first interior cell is start + 2)
             let half = pipe.cell_count >> 1;
-            let state: vec3f = select(pipe.right_init_state, pipe.left_init_state, index <= (pipe.start_index + half));
+            let state: vec3f = select(pipe.right_init_state, pipe.left_init_state, index <= (pipe.start_index + half + 1));
             let wall_coarse = round(pipe.wall_init_T * WALL_GRID) / WALL_GRID; //see add_to_wall
             states1[index] = CellData(state.x, state.y * state.x, state.z / (GAMMA - 1.0) + 0.5 * state.x * state.y * state.y, pipe.outer_diameter, pipe.wall_thickness, wall_coarse, pipe.wall_init_T - wall_coarse, i);
             states2[index] = states1[index];
@@ -165,38 +180,248 @@ fn init(@builtin(global_invocation_id) id: vec3u) {
 
 }
 
-@compute @workgroup_size(WG_SIZE)
-fn update(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,  
-) {
-    let global_index = gid.x;
-    let in_bounds = global_index < params.total_cells;
-    let pipe = params.pipes[states1[global_index].pipe_id];
-    let pipe_index = global_index - pipe.start_index;
-    let is_interior = in_bounds && pipe_index >= 1 && pipe_index <= pipe.cell_count;
-    let is_right_ghost = in_bounds && pipe_index == pipe.cell_count + 1;
-
-    // The right ghost computes the last interior cell's right face
-    if is_interior || is_right_ghost {
-        fluxes[lid.x] = hllc(global_index - 1, GAMMA); // F_{i-1/2}
+///Conserved variables of a cell in states1 (true) or states2 (false)
+fn load_q(index: u32, from_states1: bool) -> vec3f {
+    if from_states1 {
+        return vec3f(states1[index].q1, states1[index].q2, states1[index].q3);
     }
-    if is_interior && lid.x == WG_SIZE - 1 {
-        fluxes[WG_SIZE] = hllc(global_index, GAMMA);   // F_{i+1/2}
+    return vec3f(states2[index].q1, states2[index].q2, states2[index].q3);
+}
+
+fn store_q(index: u32, q: vec3f, to_states1: bool) {
+    if to_states1 {
+        states1[index].q1 = q.x;
+        states1[index].q2 = q.y;
+        states1[index].q3 = q.z;
+    } else {
+        states2[index].q1 = q.x;
+        states2[index].q2 = q.y;
+        states2[index].q3 = q.z;
+    }
+}
+
+///The four cells the face i - 1/2 is reconstructed from, as positions within the pipe
+struct Stencil {
+    rel: vec4<i32>,      //cells i - 2, i - 1, i, i + 1
+    first_order: bool,   //use the two cell averages next to the face, unreconstructed
+}
+
+///Stencil of the face on the left of the cell at pipe position i_rel. At a flat end the face on the
+///boundary is first order and the stencil next to it stops at the end cell, because the ghost holds
+///the boundary state rather than a cell average and must not set a slope (Dubois 2001, section 4.4,
+///eq. 4.4.18). Other ends use their mirrored ghosts as ordinary cells
+fn face_stencil(i_rel: i32, pipe: Pipe) -> Stencil {
+    let n = i32(pipe.cell_count);
+    let flat_l = pipe.boundaries[0] == 3;
+    let flat_r = pipe.boundaries[1] == 3;
+    if (flat_l && i_rel == 2) || (flat_r && i_rel == n + 2) {
+        return Stencil(vec4<i32>(i_rel - 1, i_rel - 1, i_rel, i_rel), true);
+    }
+    var rel = vec4<i32>(i_rel - 2, i_rel - 1, i_rel, i_rel + 1);
+    if flat_l { rel = max(rel, vec4<i32>(2)); }
+    if flat_r { rel = min(rel, vec4<i32>(n + 1)); }
+    return Stencil(rel, false);
+}
+
+///LimO3 smoothness indicator of a cell for each variable (Cada 2009, eq. 4.34), from the differences
+///to its two neighbours, with one radius per variable (LIMO3_R)
+fn limo3_eta(d_minus: vec3f, d_plus: vec3f, dx: f32) -> vec3f {
+    let scale = LIMO3_R * dx;
+    return (d_minus * d_minus + d_plus * d_plus) / (scale * scale);
+}
+
+///Value of a cell at one of its faces: the cell value plus half the LimO3 slope (Cada 2009, eq. 4.41,
+///with a hard switch for its machine-precision blend). d_face is the difference across that face and
+///d_away the one across the other face, both taken in the direction from the other face towards this
+///one, so theta = d_away / d_face is positive for monotone data.
+///Written with differences so the unlimited branch never forms an infinite ratio
+fn limo3_face(q: vec3f, d_face: vec3f, d_away: vec3f, eta: vec3f) -> vec3f {
+    //smooth data: the unlimited third-order reconstruction, phi = (2 + theta) / 3 (kappa = 1/3,
+    //van Leer and Nishikawa 2021)
+    let unlimited = (2.0 * d_face + d_away) / 3.0;
+    //otherwise the shock-capturing limiter phi-hat (Cada 2009, eq. 4.23), which is bounded, so theta
+    //can be anything finite when d_face is 0
+    let safe = abs(d_face) >= vec3f(1e-30);
+    let theta = select(vec3f(0.0), d_away / select(vec3f(1.0), d_face, safe), safe);
+    let third = (2.0 + theta) / 3.0;
+    let phi_hat = max(vec3f(0.0), min(third, max(-0.5 * theta, min(min(2.0 * theta, third), vec3f(1.6)))));
+    return q + 0.5 * select(phi_hat * d_face, unlimited, eta <= vec3f(1.0));
+}
+
+///HLLC flux at the face between cells qm1 and q0, from values reconstructed with cells qm2 to qp1
+///(conserved variables, limited directly), or from the two cell averages if first_order
+fn face_flux(qm2: vec3f, qm1: vec3f, q0: vec3f, qp1: vec3f, dx: f32, first_order: bool) -> vec3f {
+    var left = decode_all(qm1, GAMMA);
+    var right = decode_all(q0, GAMMA);
+    if !first_order {
+        let d_mid = q0 - qm1;
+        let d_left = qm1 - qm2;
+        let d_right = qp1 - q0;
+        let l = decode_all(limo3_face(qm1, d_mid, d_left, limo3_eta(d_left, d_mid, dx)), GAMMA);
+        let r = decode_all(limo3_face(q0, -d_mid, -d_right, limo3_eta(d_mid, d_right, dx)), GAMMA);
+        //safety net, not from the papers: if either reconstructed value is nonphysical, the face
+        //falls back to the cell averages
+        if l.rho > 0.0 && l.p > 0.0 && r.rho > 0.0 && r.p > 0.0 {
+            left = l;
+            right = r;
+        }
+    }
+    return hllc(left, right, GAMMA);
+}
+
+///Runge-Kutta stages 1 and 2 of the third-order SSP scheme: u1 = u^n + dt L(u^n), then
+///u2 = 3/4 u^n + 1/4 (u1 + dt L(u1)), written to states2. Each workgroup makes u2 for its 64 cells
+///[s, s + 63]. u1 stays in workgroup memory, which no other workgroup can see, so the tile also
+///makes u1 for 2 cells past each edge, from u^n read 4 cells past each edge
+@compute @workgroup_size(WG_SIZE)
+fn rk_stage_12(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    if lid.x == 0 { shared_dt = partials[0]; }
+    let dt = workgroupUniformLoad(&shared_dt);
+    if dt == 0.0 { return; }
+
+    let s = i32(wid.x * WG_SIZE);
+    let total = i32(params.total_cells);
+
+    //(1) u^n for [s - 4, s + 67]
+    for (var k = lid.x; k < TILE_Q; k += WG_SIZE) {
+        let g = s - 4 + i32(k);
+        let inside = g >= 0 && g < total;
+        tile_q[k] = select(vec3f(0.0), load_q(u32(clamp(g, 0, total - 1)), true), inside);
     }
     workgroupBarrier();
 
-    let dt = partials[0];
-    if !is_interior || dt == 0.0 { return; }
+    //(2) stage 1 fluxes at the left faces of cells [s - 2, s + 66]. Only faces of a pipe's interior
+    //cells are made, so a stencil never reaches into the next pipe
+    for (var k = lid.x; k < TILE_FACES; k += WG_SIZE) {
+        let g = s - 2 + i32(k);
+        var f = vec3f(0.0);
+        if g >= 0 && g < total {
+            let pipe = params.pipes[states1[g].pipe_id];
+            let rel = g - i32(pipe.start_index);
+            if rel >= 2 && rel <= i32(pipe.cell_count) + 2 {
+                let st = face_stencil(rel, pipe);
+                let t = st.rel + vec4<i32>(i32(pipe.start_index) - (s - 4)); //positions in tile_q
+                f = face_flux(tile_q[t.x], tile_q[t.y], tile_q[t.z], tile_q[t.w], pipe.dx, st.first_order);
+            }
+        }
+        fluxes[k] = f;
+    }
+    workgroupBarrier();
 
-    let odd = time_buffer[1] % 2 == 1;
-    let old_state = select(
-        vec3f(states2[global_index].q1, states2[global_index].q2, states2[global_index].q3),
-        vec3f(states1[global_index].q1, states1[global_index].q2, states1[global_index].q3),
-        odd,
-    );
+    //(3) u1 for the interior cells of [s - 2, s + 65]; ghosts keep u^n until (4)
+    for (var k = lid.x; k < TILE_U1; k += WG_SIZE) {
+        let g = s - 2 + i32(k);
+        var u1 = tile_q[k + 2];
+        if g >= 0 && g < total {
+            let pipe = params.pipes[states1[g].pipe_id];
+            let rel = g - i32(pipe.start_index);
+            if rel >= 2 && rel <= i32(pipe.cell_count) + 1 {
+                u1 -= (dt / pipe.dx) * (fluxes[k + 1] - fluxes[k]);
+            }
+        }
+        tile_u1[k] = u1;
+    }
+    workgroupBarrier();
 
-    var new_state = old_state - (dt / pipe.dx) * (fluxes[lid.x + 1] - fluxes[lid.x]);
+    //(4) ghosts of u1, by the same rule as the boundary passes. A ghost whose source cells are
+    //outside the tile isn't used by any of the tile's 64 cells
+    for (var k = lid.x; k < TILE_U1; k += WG_SIZE) {
+        let g = s - 2 + i32(k);
+        if g >= 0 && g < total {
+            let pipe = params.pipes[states1[g].pipe_id];
+            let rel = g - i32(pipe.start_index);
+            let n = i32(pipe.cell_count);
+            if rel < 2 || rel > n + 1 {
+                let left = rel < 2;
+                let layer = select(rel - (n + 2), 1 - rel, left);
+                let offset = i32(pipe.start_index) - (s - 2); //tile_u1 position of the pipe's first ghost
+                let src = select(n + 1 - layer, 2 + layer, left) + offset;
+                let edge = select(n + 1, 2, left) + offset;
+                if src >= 0 && src < i32(TILE_U1) && edge >= 0 && edge < i32(TILE_U1) {
+                    let kind = pipe.boundaries[select(1, 0, left)];
+                    tile_u1[k] = ghost_state(kind, tile_u1[src], tile_u1[edge], select(1.0, -1.0, left));
+                }
+            }
+        }
+    }
+    workgroupBarrier();
+
+    //(5) stage 2 fluxes at the left faces of cells [s, s + 64]
+    for (var k = lid.x; k < WG_SIZE + 1; k += WG_SIZE) {
+        let g = s + i32(k);
+        var f = vec3f(0.0);
+        if g < total {
+            let pipe = params.pipes[states1[g].pipe_id];
+            let rel = g - i32(pipe.start_index);
+            if rel >= 2 && rel <= i32(pipe.cell_count) + 2 {
+                let st = face_stencil(rel, pipe);
+                let t = st.rel + vec4<i32>(i32(pipe.start_index) - (s - 2)); //positions in tile_u1
+                f = face_flux(tile_u1[t.x], tile_u1[t.y], tile_u1[t.z], tile_u1[t.w], pipe.dx, st.first_order);
+            }
+        }
+        fluxes[k] = f;
+    }
+    workgroupBarrier();
+
+    //(6) this thread's cell: copy its wall for rk_stage_3, then u2
+    let g = s + i32(lid.x);
+    if g >= total { return; }
+    let index = u32(g);
+    states2[index].wall_T = states1[index].wall_T;
+    states2[index].wall_T_low = states1[index].wall_T_low;
+    let pipe = params.pipes[states1[index].pipe_id];
+    let rel = g - i32(pipe.start_index);
+    if rel < 2 || rel > i32(pipe.cell_count) + 1 { return; }
+    let u1 = tile_u1[lid.x + 2] - (dt / pipe.dx) * (fluxes[lid.x + 1] - fluxes[lid.x]);
+    store_q(index, 0.75 * tile_q[lid.x + 4] + 0.25 * u1, false);
+}
+
+///Flux at the face on the left of the cell at pipe position rel, from u2 in states2
+fn stage_3_flux(rel: i32, pipe: Pipe) -> vec3f {
+    let st = face_stencil(rel, pipe);
+    let t = vec4<u32>(st.rel + vec4<i32>(i32(pipe.start_index)));
+    return face_flux(load_q(t.x, false), load_q(t.y, false), load_q(t.z, false), load_q(t.w, false), pipe.dx, st.first_order);
+}
+
+///Runge-Kutta stage 3: u^(n+1) = 1/3 u^n + 2/3 (u2 + dt L(u2)), written over u^n in states1. A cell
+///reads only its own u^n from states1, so updating in place is safe. Wall friction and heat transfer
+///are then applied once per step with the full dt, split from the flux update as before
+@compute @workgroup_size(WG_SIZE)
+fn rk_stage_3(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    if lid.x == 0 { shared_dt = partials[0]; }
+    let dt = workgroupUniformLoad(&shared_dt);
+    if dt == 0.0 { return; }
+
+    let global_index = gid.x;
+    let in_bounds = global_index < params.total_cells;
+    let pipe = params.pipes[states1[min(global_index, params.total_cells - 1)].pipe_id];
+    let pipe_index = i32(global_index) - i32(pipe.start_index);
+    let n = i32(pipe.cell_count);
+    let is_interior = in_bounds && pipe_index >= 2 && pipe_index <= n + 1;
+    let is_right_ghost = in_bounds && pipe_index == n + 2;
+
+    //the first right ghost computes the last interior cell's right face
+    if is_interior || is_right_ghost {
+        fluxes[lid.x] = stage_3_flux(pipe_index, pipe);         // F_{i-1/2}
+    }
+    if is_interior && lid.x == WG_SIZE - 1 {
+        fluxes[WG_SIZE] = stage_3_flux(pipe_index + 1, pipe);   // F_{i+1/2}
+    }
+    workgroupBarrier();
+
+    if !is_interior { return; }
+
+    let u_n = load_q(global_index, true);
+    let u2 = load_q(global_index, false);
+    //written as u^n + 2/3 (u2 + dt L(u2) - u^n): 2/3 isn't exact in f32, and in the form
+    //1/3 u^n + 2/3 (...) its rounding would scale every cell by 1 + 2e-8 each step and create mass
+    var new_state = u_n + (2.0 / 3.0) * (u2 - (dt / pipe.dx) * (fluxes[lid.x + 1] - fluxes[lid.x]) - u_n);
 
     //wall friction, split from the flux update and applied semi-implicitly so it can't reverse the flow.
     //Density and energy are unchanged: the wall does no work, so the lost kinetic energy becomes heat
@@ -205,10 +430,11 @@ fn update(
     let flow = wall_flow(prim.x, prim.y, prim.z, d_i);
     new_state.y = new_state.y / (1.0 + friction_rate(flow, prim.x, prim.y, d_i, pipe.roughness_term) * dt);
 
-    //old wall temperatures; at either pipe end the missing neighbour is the cell itself, so the ends are insulated
-    let tw = read_wall_T(global_index, odd);
-    let tw_left = select(read_wall_T(global_index - 1, odd), tw, pipe_index == 1);
-    let tw_right = select(read_wall_T(global_index + 1, odd), tw, pipe_index == pipe.cell_count);
+    //old wall temperatures (the copy in states2); at either pipe end the missing neighbour is the
+    //cell itself, so the ends are insulated
+    let tw = read_wall_T(global_index);
+    let tw_left = select(read_wall_T(global_index - 1), tw, pipe_index == 2);
+    let tw_right = select(read_wall_T(global_index + 1), tw, pipe_index == n + 1);
 
     //(1) conduction along the wall, explicit
     let laplacian = (tw_left.x - 2.0 * tw.x + tw_right.x) + (tw_left.y - 2.0 * tw.y + tw_right.y);
@@ -236,29 +462,14 @@ fn update(
 
     let new_wall = add_to_wall(tw, d_cond + d_exchange + d_out);
 
-    //write to the correct buffer (this will never branch)
-    if odd {
-        states2[global_index].q1 = new_state.x;
-        states2[global_index].q2 = new_state.y;
-        states2[global_index].q3 = new_state.z;
-        states2[global_index].wall_T = new_wall.x;
-        states2[global_index].wall_T_low = new_wall.y;
-    } else {
-        states1[global_index].q1 = new_state.x;
-        states1[global_index].q2 = new_state.y;
-        states1[global_index].q3 = new_state.z;
-        states1[global_index].wall_T = new_wall.x;
-        states1[global_index].wall_T_low = new_wall.y;
-    }
+    store_q(global_index, new_state, true);
+    states1[global_index].wall_T = new_wall.x;
+    states1[global_index].wall_T_low = new_wall.y;
 }
 
-///Wall temperature (high, low) from the buffer being read this cycle
-fn read_wall_T(index: u32, odd: bool) -> vec2f {
-    return select(
-        vec2f(states2[index].wall_T, states2[index].wall_T_low),
-        vec2f(states1[index].wall_T, states1[index].wall_T_low),
-        odd,
-    );
+///Wall temperature (high, low) at the start of the step, from the copy rk_stage_12 makes in states2
+fn read_wall_T(index: u32) -> vec2f {
+    return vec2f(states2[index].wall_T, states2[index].wall_T_low);
 }
 
 ///Adds a small change to a wall temperature held as (coarse, fine). The change goes into the fine
@@ -272,46 +483,49 @@ fn add_to_wall(t: vec2f, delta: f32) -> vec2f {
 }
 
 
-@compute @workgroup_size(2)
-fn apply_boundaries(
+///Conserved ghost state for boundary type kind (1 transmissive, 2 closed, 3 flat end), from the
+///interior cell it mirrors (src) and the end cell (edge). outward is +1 at a pipe's right end and -1
+///at its left. Transmissive and closed ends mirror the pipe: the inner ghost copies the end cell and
+///the outer ghost the next cell in, with the velocity flipped for a closed end (Toro 2009, eqs. 14.6
+///and 14.7). A flat end gives both ghosts its boundary state
+fn ghost_state(kind: u32, src: vec3f, edge: vec3f, outward: f32) -> vec3f {
+    if kind == 3 {
+        return flat_end_ghost(edge, outward, params.atmos_p, params.atmos_T + 273.15);
+    }
+    return vec3f(src.x, select(src.y, -src.y, kind == 2), src.z);
+}
+
+///Fills one ghost of one pipe in states1 (true) or states2 (false). 4 threads per pipe:
+///lid & 1 picks the end (0 left, 1 right) and lid >> 1 the ghost (0 next to the pipe, 1 outside it)
+fn fill_ghost(lid: u32, pipe_id: u32, in_states1: bool) {
+    let pipe = params.pipes[pipe_id];
+    let left = (lid & 1u) == 0u;
+    let layer = lid >> 1u;
+    let first = pipe.start_index + 2u;                   //first interior cell
+    let last = pipe.start_index + pipe.cell_count + 1u;  //last interior cell
+    let ghost = select(last + 1u + layer, first - 1u - layer, left);
+    let src = select(last - layer, first + layer, left);
+    let edge = select(last, first, left);
+    let q = ghost_state(pipe.boundaries[lid & 1u], load_q(src, in_states1), load_q(edge, in_states1), select(1.0, -1.0, left));
+    store_q(ghost, q, in_states1);
+}
+
+///Ghosts of the solution in states1, after rk_stage_3. 1 workgroup per pipe
+@compute @workgroup_size(4)
+fn boundaries_state(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wg_id: vec3<u32>,
 ) {
-    let pipe = params.pipes[wg_id.x]; //1 workgroup per pipe
+    fill_ghost(lid.x, wg_id.x, true);
+}
 
-    // lid == 0 means left boundary, lid == 1 means right boundary
-    let left_ghost = pipe.start_index;
-    let right_ghost = left_ghost + pipe.cell_count + 1;
-    
-    let ghost_id = select(right_ghost, left_ghost, lid.x == 0);
-    let edge_id = select(right_ghost - 1, left_ghost + 1, lid.x == 0);
-
-    let edge = select(
-        vec3f(states1[edge_id].q1, states1[edge_id].q2, states1[edge_id].q3),
-        vec3f(states2[edge_id].q1, states2[edge_id].q2, states2[edge_id].q3),
-        time_buffer[1] % 2 == 1,
-    );
-
-    //transmissive by default
-    var new_ghost = edge; 
-
-    //change to mirrored closed end if selected (flips velocity against itself equally)
-    new_ghost.y = select(new_ghost.y, -new_ghost.y, pipe.boundaries[lid.x] == 2);
-
-    //if flat end (abrupt pipe end open to atmosphere) is chosen
-    if pipe.boundaries[lid.x] == 3 {
-        new_ghost = flat_end_ghost(edge, select(1.0, -1.0, lid.x == 0), params.atmos_p, params.atmos_T + 273.15);
-    }
-
-    if time_buffer[1] % 2 == 1 {
-        states2[ghost_id].q1 = new_ghost.x;
-        states2[ghost_id].q2 = new_ghost.y;
-        states2[ghost_id].q3 = new_ghost.z;
-    } else {
-        states1[ghost_id].q1 = new_ghost.x;
-        states1[ghost_id].q2 = new_ghost.y;
-        states1[ghost_id].q3 = new_ghost.z;
-    }
+///Ghosts of u2 in states2, after rk_stage_12. 1 workgroup per pipe
+@compute @workgroup_size(4)
+fn boundaries_scratch(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+) {
+    fill_ghost(lid.x, wg_id.x, false);
 }
 
 ///The wave that joins the end cell (rho, p, a) to a boundary pressure
@@ -422,9 +636,7 @@ fn flat_end_conserved(rho: f32, u: f32, p: f32) -> vec3f {
 
 ///Returns the HLLC flux between two decoded states, using the wave speeds of
 ///Batten, Clarke, Lambert & Causon (1997).
-fn hllc(index: u32, gamma: f32) -> vec3f {
-    let d_l = decoded[index];
-    let d_r = decoded[index+1];
+fn hllc(d_l: Decoded, d_r: Decoded, gamma: f32) -> vec3f {
 
     //(1) Roe averages of velocity, total enthalpy and sound speed
     let k = sqrt(d_r.rho / d_l.rho);
@@ -706,14 +918,7 @@ fn decode_pipe(
     || partials[0] == 0 //simulation over
     { return; }
 
-    var q: vec3f;
-    if time_buffer[1] % 2 == 0 {
-        q = vec3f(states1[index].q1, states1[index].q2, states1[index].q3);
-    } else {
-        q = vec3f(states2[index].q1, states2[index].q2, states2[index].q3);
-    }
-
-    let d = decode_all(q, GAMMA);
+    let d = decode_all(load_q(index, true), GAMMA);
 
     if !(d.rho > 0.0) {
         raise_error(3);
