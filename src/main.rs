@@ -9,19 +9,21 @@ use std::time::{Duration, Instant};
 
 const SHADER_PATH: &str = "shaders/shader.wgsl";
 const COURANT: f32 = 0.9;
-//const REDOX_WG_SIZE: u32 = 256;
-const NUM_REDOX_WG: u32 = 256;
 const T_MAX: f32 = 6.9541e-4; //seconds; matches t = 0.2 in the unitless Sod problem
 const SUBSTEPS: u32 = 500;
 const GAMMA: f32 = 1.4;
 ///Ghost cells at each end of a pipe (the third-order reconstruction reads 2 cells past a face)
 const GHOSTS: u32 = 2;
+///Cells per workgroup in the Runge-Kutta passes. MUST match TILE in the shader
+const TILE: u32 = 56;
 
 //name tags
 struct States1;
 struct States2;
+///[0] = this step's dt, [1] = its parity (see dt_slots in the shader)
 struct Partials;
-struct DecodedBuffer;
+///two slots for the next step's dt, as atomicMax keys (see dt_slots in the shader)
+struct DtSlots;
 ///[0] = elapsed time, [1] = frame count, [2] = error code, [3] = finished flag
 struct TimeBuffer;
 
@@ -39,17 +41,6 @@ struct Params {
     pipes: Box<[Pipe]>,
 }
 
-#[derive(ShaderType, Clone, Copy, Default)]
-struct Decoded {
-    q: Vec3,
-    rho: f32,
-    u: f32,
-    p: f32,
-    h: f32,
-    euler: Vec3,
-    a: f32,
-}
-
 #[derive(Resource)]
 struct TimeData {
     done: bool,
@@ -61,10 +52,6 @@ struct CellData {
     q1: f32,
     q2: f32,
     q3: f32,
-    ///meters
-    outer_diameter: f32,
-    ///meters
-    wall_thickness: f32,
     ///Kelvin, held as wall_T + wall_T_low: the wall changes by less than an f32 rounding step
     ///each cycle, so wall_T sits on a 1/1024 K grid and wall_T_low holds the remainder
     ///(see add_to_wall in the shader)
@@ -307,17 +294,14 @@ fn main() {
     let mut compute =
         ComputeShaderPlugin::new(SHADER_PATH).init_pass("init", Workgroups::over::<States1>());
 
+    //Two passes per step: third-order SSP Runge-Kutta stages 1 and 2 (u2 into States2), then stage 3
+    //(into States1). Each also writes the ghosts of the cells it makes, and rk_stage_3 makes the next
+    //step's dt, which rk_stage_12 finalizes (see dt_slots in the shader)
+    let tiles = Workgroups::exact(uvec3(pipe_store.total_cells.div_ceil(TILE), 1, 1));
     for _ in 0..SUBSTEPS {
         compute = compute
-            .pass("decode_pipe", Workgroups::over::<States1>())
-            .pass("redox_pass_1", Workgroups::exact(uvec3(NUM_REDOX_WG, 1, 1)))
-            .pass("redox_pass_2", Workgroups::exact(uvec3(1, 1, 1)))
-            //third-order SSP Runge-Kutta: stages 1 and 2 in one pass (u2 into States2), then stage 3 (into States1)
-            .pass("rk_stage_12", Workgroups::over::<States1>())
-            //TODO: If the boundary passes waste too many threads, refactor to use full size 64 workgroups
-            .pass("boundaries_scratch", Workgroups::exact(uvec3(pipe_store.pipes.len() as u32, 1, 1))) //1 workgroup per pipe
-            .pass("rk_stage_3", Workgroups::over::<States1>())
-            .pass("boundaries_state", Workgroups::exact(uvec3(pipe_store.pipes.len() as u32, 1, 1)));
+            .pass("rk_stage_12", tiles.clone())
+            .pass("rk_stage_3", tiles.clone());
     }
 
     App::new()
@@ -351,8 +335,8 @@ fn main() {
         .register_gpu_buffer::<States1, CellData>(0, 0, pipe_store.total_cells)
         .read_back_gpu_buffer::<States1, CellData>(ReadbackMode::OnRequest)
         .register_gpu_buffer::<States2, CellData>(0, 1, pipe_store.total_cells)
-        .register_gpu_buffer::<DecodedBuffer, Decoded>(0, 2, pipe_store.total_cells)
-        .register_gpu_buffer::<Partials, f32>(0, 3, NUM_REDOX_WG)
+        .register_gpu_buffer::<DtSlots, u32>(0, 2, 2)
+        .register_gpu_buffer::<Partials, f32>(0, 3, 2)
         //group 1
         .register_storage_buffer::<Params>(1, 0, false)
         .insert_resource(Params {

@@ -1,9 +1,5 @@
 const GAMMA: f32 = 1.4;
 const WG_SIZE: u32 = 64;
-//specifically for timestep reduction
-const REDOX_WG_SIZE: u32 = 256; 
-const NUM_REDOX_WG: u32 = 256;
-const TOTAL_THREADS: u32 = REDOX_WG_SIZE * NUM_REDOX_WG;
 const F32_MAX: f32 = 3.4028235e+38;
 //The f32 cycle counter stops incrementing at 2^24, so stop before reaching it
 const MAX_CYCLES: f32 = 16000000.0;
@@ -53,11 +49,14 @@ const WALL_GRID: f32 = 1024.0;
 //(Cada 2009, eq. 4.34, with one radius per variable so the indicator works in SI units).
 //Tuned on Sod (SI, 1 m pipe); revisit for engine flow
 const LIMO3_R: vec3f = vec3f(0.03, 2.6, 1583.0);
-//Threads per workgroup in the RK passes, and the cells each rk_stage_12 tile works on: u^n for
-//[s - 4, s + 67], u1 for [s - 2, s + 65] (69 faces) and u2 for the 64 cells [s, s + 63]
-const TILE_Q: u32 = 72;
-const TILE_U1: u32 = 68;
-const TILE_FACES: u32 = 69;
+//Cells per workgroup in both RK passes, which run WG_SIZE threads. 56 cells make every phase of
+//rk_stage_12 fit in one round of 64 threads: u^n for [s - 4, s + 59] (64), u1 for [s - 2, s + 57]
+//(60, with 61 faces) and u2 for [s, s + 55]. With 64 cells most phases needed a second round, which
+//takes as long as the first. MUST match TILE in main.rs, which sets the workgroup count
+const TILE: u32 = 56;
+const TILE_Q: u32 = TILE + 8;
+const TILE_U1: u32 = TILE + 4;
+const TILE_FACES: u32 = TILE + 5;
 
 struct Params {
     courant: f32,
@@ -119,10 +118,6 @@ struct CellData {
     q1: f32,
     q2: f32,
     q3: f32,
-    ///meters
-    outer_diameter: f32,
-    ///meters
-    wall_thickness: f32,
     ///wall temperature in Kelvin, held as wall_T + wall_T_low: a wall changes by much less than
     ///an f32 rounding step each cycle, so wall_T sits on a 1/WALL_GRID K grid and wall_T_low
     ///holds the remainder (see add_to_wall)
@@ -136,20 +131,26 @@ struct CellData {
 //First 3 are state values, then the pipe wall. Each pipe has 2 ghost cells at each end
 @group(0) @binding(0) var<storage, read_write> states1: array<CellData>;
 @group(0) @binding(1) var<storage, read_write> states2: array<CellData>;
-@group(0) @binding(2) var<storage, read_write> decoded: array<Decoded>;
+//The time step. Each step's rk_stage_3 makes the next step's dt from the cells it has just updated,
+//as an atomicMax over dt keys (see dt_key) into one of two slots; the step after that reads it in
+//rk_stage_12. Steps alternate slots by the parity of the cycle count, so the slot being read is
+//never the one being written, and workgroup 0 of rk_stage_12 empties the other slot (0 = no value).
+@group(0) @binding(2) var<storage, read_write> dt_slots: array<atomic<u32>>;
+//[0] this step's final dt and [1] its parity, written by rk_stage_12 for rk_stage_3
 @group(0) @binding(3) var<storage, read_write> partials: array<f32>;
 @group(1) @binding(0) var<storage> params: Params;
 @group(1) @binding(1) var<storage, read_write> time_buffer: array<f32>;
 
-//Compiler wont allow using 2*REDOX_WG_SIZE here, make sure this matches ALWAYS
-var<workgroup> scratch: array<f32, 256>;
-//face fluxes; compiler won't allow using TILE_FACES here, so keep it matching
-var<workgroup> fluxes: array<vec3f, 69>;
-//rk_stage_12's tile of u^n and u1 (sizes TILE_Q and TILE_U1)
-var<workgroup> tile_q: array<vec3f, 72>;
-var<workgroup> tile_u1: array<vec3f, 68>;
+//face fluxes; the compiler won't allow TILE_FACES here, so keep these sizes matching TILE_FACES,
+//TILE_Q and TILE_U1
+var<workgroup> fluxes: array<vec3f, 61>;
+//rk_stage_12's tile of u^n and u1
+var<workgroup> tile_q: array<vec3f, 64>;
+var<workgroup> tile_u1: array<vec3f, 60>;
 //dt, loaded once per workgroup so every thread provably sees the same value
 var<workgroup> shared_dt: f32;
+//rk_stage_3's workgroup minimum of the next dt, as a dt key
+var<workgroup> wg_dt: atomic<u32>;
 
 @compute @workgroup_size(WG_SIZE)
 fn init(@builtin(global_invocation_id) id: vec3u) {
@@ -163,19 +164,14 @@ fn init(@builtin(global_invocation_id) id: vec3u) {
             let half = pipe.cell_count >> 1;
             let state: vec3f = select(pipe.right_init_state, pipe.left_init_state, index <= (pipe.start_index + half + 1));
             let wall_coarse = round(pipe.wall_init_T * WALL_GRID) / WALL_GRID; //see add_to_wall
-            states1[index] = CellData(state.x, state.y * state.x, state.z / (GAMMA - 1.0) + 0.5 * state.x * state.y * state.y, pipe.outer_diameter, pipe.wall_thickness, wall_coarse, pipe.wall_init_T - wall_coarse, i);
+            states1[index] = CellData(state.x, state.y * state.x, state.z / (GAMMA - 1.0) + 0.5 * state.x * state.y * state.y, wall_coarse, pipe.wall_init_T - wall_coarse, i);
             states2[index] = states1[index];
+            //the first step's dt (slot 0, as the cycle count starts at 0). time_buffer, partials and
+            //dt_slots start zero-filled, so nothing here resets them (a reset could also erase an
+            //error raised by another cell)
+            atomicMax(&dt_slots[0], cell_dt_key(vec3f(states1[index].q1, states1[index].q2, states1[index].q3), pipe.dx));
             break;
         }
-    }
-
-    //ensure total time elapsed and total cycles are properly initialized
-    if index == 0 {
-        time_buffer[0] = 0;
-        time_buffer[1] = 0;
-        time_buffer[2] = 0;
-        time_buffer[3] = 0;
-        partials[0] = 1; //initialize dt to a nonzero number
     }
 
 }
@@ -270,22 +266,22 @@ fn face_flux(qm2: vec3f, qm1: vec3f, q0: vec3f, qp1: vec3f, dx: f32, first_order
 }
 
 ///Runge-Kutta stages 1 and 2 of the third-order SSP scheme: u1 = u^n + dt L(u^n), then
-///u2 = 3/4 u^n + 1/4 (u1 + dt L(u1)), written to states2. Each workgroup makes u2 for its 64 cells
-///[s, s + 63]. u1 stays in workgroup memory, which no other workgroup can see, so the tile also
+///u2 = 3/4 u^n + 1/4 (u1 + dt L(u1)), written to states2. Each workgroup makes u2 for its TILE cells
+///[s, s + TILE - 1]. u1 stays in workgroup memory, which no other workgroup can see, so the tile also
 ///makes u1 for 2 cells past each edge, from u^n read 4 cells past each edge
 @compute @workgroup_size(WG_SIZE)
 fn rk_stage_12(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
 ) {
-    if lid.x == 0 { shared_dt = partials[0]; }
+    if lid.x == 0 { shared_dt = begin_step(wid.x == 0u); }
     let dt = workgroupUniformLoad(&shared_dt);
     if dt == 0.0 { return; }
 
-    let s = i32(wid.x * WG_SIZE);
+    let s = i32(wid.x * TILE);
     let total = i32(params.total_cells);
 
-    //(1) u^n for [s - 4, s + 67]
+    //(1) u^n for [s - 4, s + TILE + 3]
     for (var k = lid.x; k < TILE_Q; k += WG_SIZE) {
         let g = s - 4 + i32(k);
         let inside = g >= 0 && g < total;
@@ -293,7 +289,7 @@ fn rk_stage_12(
     }
     workgroupBarrier();
 
-    //(2) stage 1 fluxes at the left faces of cells [s - 2, s + 66]. Only faces of a pipe's interior
+    //(2) stage 1 fluxes at the left faces of cells [s - 2, s + TILE + 2]. Only faces of a pipe's interior
     //cells are made, so a stencil never reaches into the next pipe
     for (var k = lid.x; k < TILE_FACES; k += WG_SIZE) {
         let g = s - 2 + i32(k);
@@ -311,7 +307,7 @@ fn rk_stage_12(
     }
     workgroupBarrier();
 
-    //(3) u1 for the interior cells of [s - 2, s + 65]; ghosts keep u^n until (4)
+    //(3) u1 for the interior cells of [s - 2, s + TILE + 1]; ghosts keep u^n until (4)
     for (var k = lid.x; k < TILE_U1; k += WG_SIZE) {
         let g = s - 2 + i32(k);
         var u1 = tile_q[k + 2];
@@ -326,8 +322,8 @@ fn rk_stage_12(
     }
     workgroupBarrier();
 
-    //(4) ghosts of u1, by the same rule as the boundary passes. A ghost whose source cells are
-    //outside the tile isn't used by any of the tile's 64 cells
+    //(4) ghosts of u1, by the same rule as write_ghosts. A ghost whose source cells are
+    //outside the tile isn't used by any of the tile's cells
     for (var k = lid.x; k < TILE_U1; k += WG_SIZE) {
         let g = s - 2 + i32(k);
         if g >= 0 && g < total {
@@ -349,8 +345,8 @@ fn rk_stage_12(
     }
     workgroupBarrier();
 
-    //(5) stage 2 fluxes at the left faces of cells [s, s + 64]
-    for (var k = lid.x; k < WG_SIZE + 1; k += WG_SIZE) {
+    //(5) stage 2 fluxes at the left faces of cells [s, s + TILE]
+    for (var k = lid.x; k < TILE + 1; k += WG_SIZE) {
         let g = s + i32(k);
         var f = vec3f(0.0);
         if g < total {
@@ -367,6 +363,7 @@ fn rk_stage_12(
     workgroupBarrier();
 
     //(6) this thread's cell: copy its wall for rk_stage_3, then u2
+    if lid.x >= TILE { return; }
     let g = s + i32(lid.x);
     if g >= total { return; }
     let index = u32(g);
@@ -376,7 +373,9 @@ fn rk_stage_12(
     let rel = g - i32(pipe.start_index);
     if rel < 2 || rel > i32(pipe.cell_count) + 1 { return; }
     let u1 = tile_u1[lid.x + 2] - (dt / pipe.dx) * (fluxes[lid.x + 1] - fluxes[lid.x]);
-    store_q(index, 0.75 * tile_q[lid.x + 4] + 0.25 * u1, false);
+    let u2 = 0.75 * tile_q[lid.x + 4] + 0.25 * u1;
+    store_q(index, u2, false);
+    write_ghosts(index, pipe, rel, i32(pipe.cell_count), u2, false, false);
 }
 
 ///Flux at the face on the left of the cell at pipe position rel, from u2 in states2
@@ -388,18 +387,24 @@ fn stage_3_flux(rel: i32, pipe: Pipe) -> vec3f {
 
 ///Runge-Kutta stage 3: u^(n+1) = 1/3 u^n + 2/3 (u2 + dt L(u2)), written over u^n in states1. A cell
 ///reads only its own u^n from states1, so updating in place is safe. Wall friction and heat transfer
-///are then applied once per step with the full dt, split from the flux update as before
+///are then applied once per step with the full dt, split from the flux update as before. Each cell
+///also gives the next step's dt limit, while its new state is still in registers
 @compute @workgroup_size(WG_SIZE)
 fn rk_stage_3(
-    @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
 ) {
-    if lid.x == 0 { shared_dt = partials[0]; }
+    if lid.x == 0 {
+        shared_dt = partials[0];
+        atomicStore(&wg_dt, 0u);
+    }
     let dt = workgroupUniformLoad(&shared_dt);
     if dt == 0.0 { return; }
 
-    let global_index = gid.x;
-    let in_bounds = global_index < params.total_cells;
+    //threads 0 to TILE - 1 own the tile's cells; thread TILE takes the first cell of the next tile,
+    //whose left face is the last cell's right face, so every thread makes at most one face
+    let global_index = wid.x * TILE + lid.x;
+    let in_bounds = global_index < params.total_cells && lid.x <= TILE;
     let pipe = params.pipes[states1[min(global_index, params.total_cells - 1)].pipe_id];
     let pipe_index = i32(global_index) - i32(pipe.start_index);
     let n = i32(pipe.cell_count);
@@ -410,18 +415,31 @@ fn rk_stage_3(
     if is_interior || is_right_ghost {
         fluxes[lid.x] = stage_3_flux(pipe_index, pipe);         // F_{i-1/2}
     }
-    if is_interior && lid.x == WG_SIZE - 1 {
-        fluxes[WG_SIZE] = stage_3_flux(pipe_index + 1, pipe);   // F_{i+1/2}
-    }
     workgroupBarrier();
 
-    if !is_interior { return; }
+    //the next step's dt: the workgroup's minimum, then one atomic per workgroup. Every thread has to
+    //reach the barrier, so the cell update is a function rather than an early return
+    var key = 0u;
+    if is_interior && lid.x < TILE { key = stage_3_cell(global_index, lid.x, pipe, pipe_index, n, dt); }
+    atomicMax(&wg_dt, key);
+    workgroupBarrier();
+    if lid.x == 0u {
+        atomicMax(&dt_slots[1u - u32(partials[1])], atomicLoad(&wg_dt));
+        //the step's time and cycle count move on here, not in rk_stage_12, where every workgroup reads them
+        if wid.x == 0u {
+            time_buffer[0] += dt;
+            time_buffer[1] += 1.0;
+        }
+    }
+}
 
+///One interior cell of rk_stage_3, then its ghosts. Returns the dt key of the cell and those ghosts
+fn stage_3_cell(global_index: u32, l: u32, pipe: Pipe, pipe_index: i32, n: i32, dt: f32) -> u32 {
     let u_n = load_q(global_index, true);
     let u2 = load_q(global_index, false);
     //written as u^n + 2/3 (u2 + dt L(u2) - u^n): 2/3 isn't exact in f32, and in the form
     //1/3 u^n + 2/3 (...) its rounding would scale every cell by 1 + 2e-8 each step and create mass
-    var new_state = u_n + (2.0 / 3.0) * (u2 - (dt / pipe.dx) * (fluxes[lid.x + 1] - fluxes[lid.x]) - u_n);
+    var new_state = u_n + (2.0 / 3.0) * (u2 - (dt / pipe.dx) * (fluxes[l + 1] - fluxes[l]) - u_n);
 
     //wall friction, split from the flux update and applied semi-implicitly so it can't reverse the flow.
     //Density and energy are unchanged: the wall does no work, so the lost kinetic energy becomes heat
@@ -465,6 +483,8 @@ fn rk_stage_3(
     store_q(global_index, new_state, true);
     states1[global_index].wall_T = new_wall.x;
     states1[global_index].wall_T_low = new_wall.y;
+    let ghost_key = write_ghosts(global_index, pipe, pipe_index, n, new_state, true, true);
+    return max(cell_dt_key(new_state, pipe.dx), ghost_key);
 }
 
 ///Wall temperature (high, low) at the start of the step, from the copy rk_stage_12 makes in states2
@@ -495,37 +515,38 @@ fn ghost_state(kind: u32, src: vec3f, edge: vec3f, outward: f32) -> vec3f {
     return vec3f(src.x, select(src.y, -src.y, kind == 2), src.z);
 }
 
-///Fills one ghost of one pipe in states1 (true) or states2 (false). 4 threads per pipe:
-///lid & 1 picks the end (0 left, 1 right) and lid >> 1 the ghost (0 next to the pipe, 1 outside it)
-fn fill_ghost(lid: u32, pipe_id: u32, in_states1: bool) {
-    let pipe = params.pipes[pipe_id];
-    let left = (lid & 1u) == 0u;
-    let layer = lid >> 1u;
-    let first = pipe.start_index + 2u;                   //first interior cell
-    let last = pipe.start_index + pipe.cell_count + 1u;  //last interior cell
-    let ghost = select(last + 1u + layer, first - 1u - layer, left);
-    let src = select(last - layer, first + layer, left);
-    let edge = select(last, first, left);
-    let q = ghost_state(pipe.boundaries[lid & 1u], load_q(src, in_states1), load_q(edge, in_states1), select(1.0, -1.0, left));
-    store_q(ghost, q, in_states1);
-}
-
-///Ghosts of the solution in states1, after rk_stage_3. 1 workgroup per pipe
-@compute @workgroup_size(4)
-fn boundaries_state(
-    @builtin(local_invocation_id) lid: vec3<u32>,
-    @builtin(workgroup_id) wg_id: vec3<u32>,
-) {
-    fill_ghost(lid.x, wg_id.x, true);
-}
-
-///Ghosts of u2 in states2, after rk_stage_12. 1 workgroup per pipe
-@compute @workgroup_size(4)
-fn boundaries_scratch(
-    @builtin(local_invocation_id) lid: vec3<u32>,
-    @builtin(workgroup_id) wg_id: vec3<u32>,
-) {
-    fill_ghost(lid.x, wg_id.x, false);
+///Ghosts written by the thread that makes the interior cell they copy, in the same pass, so no pass
+///is needed between the Runge-Kutta passes. q is the new state of the cell at pipe position rel, in
+///states1 (true) or states2 (false). Left end: cell 2 makes ghost 1 and cell 3 ghost 0; a flat end
+///gives both ghosts cell 2's boundary state. The right end is the mirror image. Neither Runge-Kutta
+///pass reads the ghosts it writes. If with_dt, returns the ghosts' dt key (0 if none were written)
+fn write_ghosts(index: u32, pipe: Pipe, rel: i32, n: i32, q: vec3f, to_states1: bool, with_dt: bool) -> u32 {
+    let kind_l = pipe.boundaries[0];
+    let kind_r = pipe.boundaries[1];
+    var key = 0u;
+    if rel == 2 {
+        let g = ghost_state(kind_l, q, q, -1.0);
+        store_q(index - 1u, g, to_states1);
+        if kind_l == 3u { store_q(index - 2u, g, to_states1); }
+        if with_dt { key = max(key, cell_dt_key(g, pipe.dx)); }
+    }
+    if rel == 3 && kind_l != 3u {
+        let g = ghost_state(kind_l, q, q, -1.0);
+        store_q(index - 3u, g, to_states1);
+        if with_dt { key = max(key, cell_dt_key(g, pipe.dx)); }
+    }
+    if rel == n + 1 {
+        let g = ghost_state(kind_r, q, q, 1.0);
+        store_q(index + 1u, g, to_states1);
+        if kind_r == 3u { store_q(index + 2u, g, to_states1); }
+        if with_dt { key = max(key, cell_dt_key(g, pipe.dx)); }
+    }
+    if rel == n && kind_r != 3u {
+        let g = ghost_state(kind_r, q, q, 1.0);
+        store_q(index + 3u, g, to_states1);
+        if with_dt { key = max(key, cell_dt_key(g, pipe.dx)); }
+    }
+    return key;
 }
 
 ///The wave that joins the end cell (rho, p, a) to a boundary pressure
@@ -800,103 +821,68 @@ fn decode_all(q: vec3f, gamma: f32) -> Decoded {
     );
 }
 
-//gets the local timestep for this cell
-fn get_timestep(index: u32) -> f32 {
-    let pipe = params.pipes[states1[index].pipe_id];
-    return params.courant * pipe.dx / (abs(decoded[index].u) + decoded[index].a);
+///dt as a key for atomicMax: the bits of a positive f32 sort like a u32's, so the inverted bits put the
+///smallest dt on the largest key. A zero-filled slot then means "no value yet", and 0xFFFFFFFF means
+///dt = 0, which stops the run
+fn dt_key(dt: f32) -> u32 {
+    return ~bitcast<u32>(dt);
 }
 
-//reduce all cells to just 256 partials
-@compute @workgroup_size(REDOX_WG_SIZE)
-fn redox_pass_1(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(local_invocation_id)  lid: vec3<u32>,
-    @builtin(workgroup_id)         wid: vec3<u32>,
-) {
-    if partials[0] == 0 { return; }
-    let n = params.total_cells;
-
-    //grid stride loop
-    var local_min = F32_MAX;
-    for (var i = gid.x; i < n; i += TOTAL_THREADS) {
-        let v = get_timestep(i);
-        local_min = min(v, local_min);
+///dt key of a cell's CFL limit, from its conserved state. Raises errors 3 and 4 for a nonphysical
+///state and 2 for a NaN limit; NaN would otherwise never win the atomicMax. Every cell and ghost goes
+///through here once per step, so these are the solver's state checks
+fn cell_dt_key(q: vec3f, dx: f32) -> u32 {
+    let c = decode_conserved(q, GAMMA);
+    if !(c.x > 0.0) {
+        raise_error(3);
+        return 0xFFFFFFFFu;
+    } else if !(c.z > 0.0) {
+        raise_error(4);
+        return 0xFFFFFFFFu;
     }
-
-    scratch[lid.x] = local_min;
-    workgroupBarrier();
-
-    var stride = REDOX_WG_SIZE >> 1;
-    while stride > 0 {
-        if lid.x < stride {
-            scratch[lid.x] = min(scratch[lid.x], scratch[lid.x + stride]);
-        }
-
-        workgroupBarrier();
-        stride >>= 1;
+    let dt = params.courant * dx / (abs(c.y) + sqrt(GAMMA * c.z / c.x));
+    if dt != dt {
+        raise_error(2);
+        return 0xFFFFFFFFu;
     }
-
-    if lid.x == 0 {
-        partials[wid.x] = scratch[0];
-    }
+    return dt_key(dt);
 }
 
-//reduces all 256 partials with a single workgroup to get the final minimum
-@compute @workgroup_size(REDOX_WG_SIZE)
-fn redox_pass_2(@builtin(local_invocation_id) lid: vec3<u32>) {
-    //if simulation is already over, end early
-    if partials[0] == 0 { return; }
+///Thread 0 of every rk_stage_12 workgroup: this step's dt from the slot rk_stage_3 filled, or 0 if
+///the run is over. Every workgroup gets the same answer from the same inputs (the slot, t and the
+///cycle count, which nothing writes during rk_stage_12); only workgroup 0 records the outcome
+fn begin_step(books: bool) -> f32 {
+    if time_buffer[3] != 0.0 { return 0.0; } //finished, or an error was raised
 
-    scratch[lid.x] = partials[lid.x];
-    workgroupBarrier();
+    let parity = u32(time_buffer[1]) & 1u;
+    let key = atomicLoad(&dt_slots[parity]);
+    var dt = bitcast<f32>(~key);
+    let t = time_buffer[0];
+    var outcome = 0.0; //0 run on, -1 finished, otherwise an error code
 
-    var stride = REDOX_WG_SIZE >> 1;
-    while stride > 0 {
-        if lid.x < stride {
-            scratch[lid.x] = min(scratch[lid.x], scratch[lid.x + stride]);
-        }
-
-        workgroupBarrier();
-        stride >>= 1;
+    if key == 0u || dt >= F32_MAX {
+        outcome = 1.0;
+    } else if dt == 0.0 {
+        outcome = -1.0; //a cell raised an error, already recorded
+    } else if t >= params.t_max {
+        outcome = -1.0;
+    } else if time_buffer[1] >= MAX_CYCLES {
+        outcome = 5.0;
+    } else if (t + dt) > params.t_max {
+        dt = params.t_max - t; //land exactly on the time limit
     }
+    if outcome != 0.0 { dt = 0.0; }
 
-    //thread 0 gives final answers
-    if lid.x == 0 {
-        var dt = scratch[0];
-        var t = time_buffer[0];
-
-        if dt != dt {
-            raise_error(2);
-            return;
-        } else if dt >= F32_MAX {
-            raise_error(1);
-            return;
-        } 
-
-        //check if simulation is finished, and set dt to 0 if it is
-        if t >= params.t_max {
-            partials[0] = 0.0;
-            time_buffer[3] = 1.0;
-            return;
-        }
-
-        if time_buffer[1] >= MAX_CYCLES {
-            raise_error(5);
-            return;
-        }
-
-        //land exactly on the time limit
-        if (t + dt) > params.t_max {
-            dt = params.t_max - t;
-        }
-
-        t += dt;
-
-        time_buffer[0] = t; //update total elapsed time
-        time_buffer[1] += 1; //update cycle counter
-        partials[0] = dt; //update dt
+    if books {
+        if outcome > 0.0 { raise_error(outcome); }
+        if outcome == -1.0 { time_buffer[3] = 1.0; }
+        partials[0] = dt;
+        partials[1] = f32(parity);
+        atomicStore(&dt_slots[1u - parity], 0u); //emptied for rk_stage_3 to fill
     }
+    return dt;
 }
+
 //1 -> dt == F32_MAX
 //2 -> dt = NaN
 //3 -> nonphysical density
@@ -904,27 +890,5 @@ fn redox_pass_2(@builtin(local_invocation_id) lid: vec3<u32>) {
 //5 -> cycle limit reached
 fn raise_error(error_id: f32) {
     time_buffer[2] = error_id;           //error flag for the CPU
-    time_buffer[3] = 1.0;                //tell the CPU the simulation is over
-    partials[0] = 0.0;                   //stop all passes
-}
-
-//Decodes the entire pipe and stores it in memory
-@compute @workgroup_size(WG_SIZE)
-fn decode_pipe(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-) {
-    let index = gid.x;
-    if index >= params.total_cells //out of bounds
-    || partials[0] == 0 //simulation over
-    { return; }
-
-    let d = decode_all(load_q(index, true), GAMMA);
-
-    if !(d.rho > 0.0) {
-        raise_error(3);
-    } else if !(d.p > 0.0) {
-        raise_error(4);
-    }
-
-    decoded[index] = d;
+    time_buffer[3] = 1.0;                //tell the CPU, and the next rk_stage_12, that the run is over
 }
