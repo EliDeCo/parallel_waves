@@ -101,6 +101,58 @@ struct Pipe {
     d_over_L: f32,
     ///Gnielinski's entrance factor 1 + (d/L)^(2/3)
     entrance_factor: f32,
+    ///at a junction end (boundary 4): junction index * MAX_BRANCHES + branch index
+    junction_slot: array<u32, 2>,
+}
+
+//Junctions (Hong & Kim 2011, the ghost junction method). The array sizes below are MAX_BRANCHES,
+//written out as the compiler won't take a constant there. MUST match MAX_BRANCHES in main.rs
+const MAX_BRANCHES: u32 = 16;
+
+///A junction's state, or one of its fluxes: mass, momentum (3D) and energy
+struct Junction5 {
+    mass: f32,
+    energy: f32,
+    momentum: vec3f,
+}
+
+///The three Runge-Kutta stage fluxes of one branch, from the junction into the pipe
+struct BranchFluxes {
+    f1: Junction5,
+    f2: Junction5,
+    f3: Junction5,
+}
+
+struct JunctionWork {
+    state: Junction5,
+    branches: array<BranchFluxes, 16>,
+}
+
+struct BranchDef {
+    ///unit vector from the junction into the pipe
+    normal: vec3f,
+    ///the pipe's bore area
+    area: f32,
+    ///global index of the pipe's end cell at the junction
+    end_cell: u32,
+    ///+1 if the pipe's left end is at the junction (pipe axis = normal), -1 for its right end
+    sign: f32,
+}
+
+struct JunctionDef {
+    branch_count: u32,
+    volume: f32,
+    rho0: f32,
+    p0: f32,
+    velocity0: vec3f,
+    ///sum of area * normal over the branches (S in Hong & Kim eq. 11)
+    wall: vec3f,
+    branches: array<BranchDef, 16>,
+}
+
+struct JunctionDefs {
+    count: u32,
+    junctions: array<JunctionDef>,
 }
 
 
@@ -138,8 +190,12 @@ struct CellData {
 @group(0) @binding(2) var<storage, read_write> dt_slots: array<atomic<u32>>;
 //[0] this step's final dt and [1] its parity, written by rk_stage_12 for rk_stage_3
 @group(0) @binding(3) var<storage, read_write> partials: array<f32>;
+//Each junction's state and its branch fluxes. Every value has one writer, and is read only in later
+//passes (see junction_stage_23)
+@group(0) @binding(4) var<storage, read_write> junctions: array<JunctionWork>;
 @group(1) @binding(0) var<storage> params: Params;
 @group(1) @binding(1) var<storage, read_write> time_buffer: array<f32>;
+@group(1) @binding(2) var<storage> junction_defs: JunctionDefs;
 
 //face fluxes; the compiler won't allow TILE_FACES here, so keep these sizes matching TILE_FACES,
 //TILE_Q and TILE_U1
@@ -151,29 +207,68 @@ var<workgroup> tile_u1: array<vec3f, 60>;
 var<workgroup> shared_dt: f32;
 //rk_stage_3's workgroup minimum of the next dt, as a dt key
 var<workgroup> wg_dt: atomic<u32>;
+//junction_stage_23: the junction's second stage, and each branch's area * F3
+var<workgroup> junction_q2: Junction5;
+var<workgroup> branch_terms: array<Junction5, 16>;
 
 @compute @workgroup_size(WG_SIZE)
 fn init(@builtin(global_invocation_id) id: vec3u) {
     let index = id.x;
+    //thread j starts junction j (there are fewer junctions than cells)
+    if index < junction_defs.count {
+        let def = junction_defs.junctions[index];
+        junctions[index].state = Junction5(def.rho0, def.p0 / (GAMMA - 1.0) + 0.5 * def.rho0 * dot(def.velocity0, def.velocity0), def.rho0 * def.velocity0);
+    }
     if index >= params.total_cells {return;}
 
     for (var i: u32 = 0; i < arrayLength(&params.pipes); i++) {
         let pipe = params.pipes[i];
         if index >= pipe.start_index && index <= (pipe.start_index + pipe.cell_count + 3) {
             //this cell belongs to this pipe (2 ghosts each side, so the first interior cell is start + 2)
-            let half = pipe.cell_count >> 1;
-            let state: vec3f = select(pipe.right_init_state, pipe.left_init_state, index <= (pipe.start_index + half + 1));
+            let rel = i32(index - pipe.start_index);
+            let n = i32(pipe.cell_count);
+            //ghosts follow their end's boundary rule from the start, made from the cells they copy as
+            //write_ghosts makes them in every later stage: at the left end, ghost 1 (and both ghosts
+            //at a flat end) from cell 2 and ghost 0 from cell 3; the right end is the mirror image
+            var q = init_cell(rel, pipe);
+            if rel < 2 {
+                let kind = pipe.boundaries[0];
+                let src = init_cell(select(3, 2, rel == 1 || kind == 3u), pipe);
+                q = ghost_state(kind, src, src, -1.0);
+            } else if rel > n + 1 {
+                let kind = pipe.boundaries[1];
+                let src = init_cell(select(n, n + 1, rel == n + 2 || kind == 3u), pipe);
+                q = ghost_state(kind, src, src, 1.0);
+            }
             let wall_coarse = round(pipe.wall_init_T * WALL_GRID) / WALL_GRID; //see add_to_wall
-            states1[index] = CellData(state.x, state.y * state.x, state.z / (GAMMA - 1.0) + 0.5 * state.x * state.y * state.y, wall_coarse, pipe.wall_init_T - wall_coarse, i);
+            states1[index] = CellData(q.x, q.y, q.z, wall_coarse, pipe.wall_init_T - wall_coarse, i);
             states2[index] = states1[index];
             //the first step's dt (slot 0, as the cycle count starts at 0). time_buffer, partials and
             //dt_slots start zero-filled, so nothing here resets them (a reset could also erase an
             //error raised by another cell)
-            atomicMax(&dt_slots[0], cell_dt_key(vec3f(states1[index].q1, states1[index].q2, states1[index].q3), pipe.dx));
+            var key = cell_dt_key(q, pipe.dx);
+            //a junction end cell makes the first step's F1 and the junction's dt limit. The junction's
+            //state is built here from its definition, as its own thread writes it in this same pass
+            let slot = end_cell_slot(rel, pipe);
+            if slot != NO_SLOT {
+                let def = &junction_defs.junctions[slot / MAX_BRANCHES];
+                let rho0 = (*def).rho0;
+                let v0 = (*def).velocity0;
+                let q_j = Junction5(rho0, (*def).p0 / (GAMMA - 1.0) + 0.5 * rho0 * dot(v0, v0), rho0 * v0);
+                key = max(key, junction_end_cell(slot, q_j, q));
+            }
+            atomicMax(&dt_slots[0], key);
             break;
         }
     }
 
+}
+
+///Initial conserved state of the cell at pipe position rel, before any boundary rule: the pipe's
+///left state up to its middle cell, then its right state
+fn init_cell(rel: i32, pipe: Pipe) -> vec3f {
+    let state = select(pipe.right_init_state, pipe.left_init_state, rel <= i32(pipe.cell_count >> 1) + 1);
+    return vec3f(state.x, state.y * state.x, state.z / (GAMMA - 1.0) + 0.5 * state.x * state.y * state.y);
 }
 
 ///Conserved variables of a cell in states1 (true) or states2 (false)
@@ -208,8 +303,9 @@ struct Stencil {
 ///eq. 4.4.18). Other ends use their mirrored ghosts as ordinary cells
 fn face_stencil(i_rel: i32, pipe: Pipe) -> Stencil {
     let n = i32(pipe.cell_count);
-    let flat_l = pipe.boundaries[0] == 3;
-    let flat_r = pipe.boundaries[1] == 3;
+    //junction ends (4) too: their faces are first order, with stencils that stop at the end cell
+    let flat_l = pipe.boundaries[0] >= 3u;
+    let flat_r = pipe.boundaries[1] >= 3u;
     if (flat_l && i_rel == 2) || (flat_r && i_rel == n + 2) {
         return Stencil(vec4<i32>(i_rel - 1, i_rel - 1, i_rel, i_rel), true);
     }
@@ -298,9 +394,14 @@ fn rk_stage_12(
             let pipe = params.pipes[states1[g].pipe_id];
             let rel = g - i32(pipe.start_index);
             if rel >= 2 && rel <= i32(pipe.cell_count) + 2 {
-                let st = face_stencil(rel, pipe);
-                let t = st.rel + vec4<i32>(i32(pipe.start_index) - (s - 4)); //positions in tile_q
-                f = face_flux(tile_q[t.x], tile_q[t.y], tile_q[t.z], tile_q[t.w], pipe.dx, st.first_order);
+                let slot = junction_face_slot(rel, pipe);
+                if slot != NO_SLOT {
+                    f = pipe_axis_flux(junctions[slot / MAX_BRANCHES].branches[slot % MAX_BRANCHES].f1, slot);
+                } else {
+                    let st = face_stencil(rel, pipe);
+                    let t = st.rel + vec4<i32>(i32(pipe.start_index) - (s - 4)); //positions in tile_q
+                    f = face_flux(tile_q[t.x], tile_q[t.y], tile_q[t.z], tile_q[t.w], pipe.dx, st.first_order);
+                }
             }
         }
         fluxes[k] = f;
@@ -353,9 +454,23 @@ fn rk_stage_12(
             let pipe = params.pipes[states1[g].pipe_id];
             let rel = g - i32(pipe.start_index);
             if rel >= 2 && rel <= i32(pipe.cell_count) + 2 {
-                let st = face_stencil(rel, pipe);
-                let t = st.rel + vec4<i32>(i32(pipe.start_index) - (s - 2)); //positions in tile_u1
-                f = face_flux(tile_u1[t.x], tile_u1[t.y], tile_u1[t.z], tile_u1[t.w], pipe.dx, st.first_order);
+                let slot = junction_face_slot(rel, pipe);
+                if slot != NO_SLOT {
+                    //F2 = flux(Q1, the end cell's u1). Q1 comes from the stored F1, as in junction_stage_23
+                    let end = select(g - 1, g, rel == 2); //the end cell is right of a left-end face
+                    let j = slot / MAX_BRANCHES;
+                    let f2 = branch_flux(junction_stage_1(j, dt), tile_u1[end - (s - 2)], slot);
+                    //stored for junction_stage_23 by the tile that owns the end cell, which is the tile
+                    //that uses it, so the pipe and the junction see the same bits
+                    if end >= s && end < s + i32(TILE) {
+                        junctions[j].branches[slot % MAX_BRANCHES].f2 = f2;
+                    }
+                    f = pipe_axis_flux(f2, slot);
+                } else {
+                    let st = face_stencil(rel, pipe);
+                    let t = st.rel + vec4<i32>(i32(pipe.start_index) - (s - 2)); //positions in tile_u1
+                    f = face_flux(tile_u1[t.x], tile_u1[t.y], tile_u1[t.z], tile_u1[t.w], pipe.dx, st.first_order);
+                }
             }
         }
         fluxes[k] = f;
@@ -380,6 +495,10 @@ fn rk_stage_12(
 
 ///Flux at the face on the left of the cell at pipe position rel, from u2 in states2
 fn stage_3_flux(rel: i32, pipe: Pipe) -> vec3f {
+    let slot = junction_face_slot(rel, pipe);
+    if slot != NO_SLOT {
+        return pipe_axis_flux(junctions[slot / MAX_BRANCHES].branches[slot % MAX_BRANCHES].f3, slot);
+    }
     let st = face_stencil(rel, pipe);
     let t = vec4<u32>(st.rel + vec4<i32>(i32(pipe.start_index)));
     return face_flux(load_q(t.x, false), load_q(t.y, false), load_q(t.z, false), load_q(t.w, false), pipe.dx, st.first_order);
@@ -484,7 +603,223 @@ fn stage_3_cell(global_index: u32, l: u32, pipe: Pipe, pipe_index: i32, n: i32, 
     states1[global_index].wall_T = new_wall.x;
     states1[global_index].wall_T_low = new_wall.y;
     let ghost_key = write_ghosts(global_index, pipe, pipe_index, n, new_state, true, true);
-    return max(cell_dt_key(new_state, pipe.dx), ghost_key);
+    var key = max(cell_dt_key(new_state, pipe.dx), ghost_key);
+    //at a junction end, the next step's F1 from this cell and the junction's new state, which
+    //junction_stage_23 wrote before this pass
+    let slot = end_cell_slot(pipe_index, pipe);
+    if slot != NO_SLOT {
+        key = max(key, junction_end_cell(slot, junctions[slot / MAX_BRANCHES].state, new_state));
+    }
+    return key;
+}
+
+//---------------------------------------------------------------- junctions
+//Ghost junction method (Hong & Kim 2011). A junction is one 3D cell joined to the end cells of its
+//pipes. Each branch's face flux is computed once and used by both sides: the junction takes it as a
+//3D flux times the pipe's area (eqs. 9-11), and the pipe takes its component along the pipe (eq. 5),
+//so mass and energy are conserved to rounding. Third-order SSP Runge-Kutta runs at the junction as in
+//the pipes, with each stage's fluxes made where their inputs already are:
+//  F1 = flux(Q^n, u^n end cell): rk_stage_3 of the step before (or init), from its new end cell
+//  F2 = flux(Q1, u1 end cell):   rk_stage_12, at the junction face, with Q1 made there from F1
+//  F3 = flux(Q2, u2 end cell):   junction_stage_23, after Q1 and Q2
+//junction_stage_23 then makes Q^(n+1). Each flux has one writer and is only read in later passes.
+
+const NO_SLOT: u32 = 0xFFFFFFFFu;
+
+///Junction slot (junction * MAX_BRANCHES + branch) of the face on the left of pipe position rel, if
+///that face is on a junction, else NO_SLOT
+fn junction_face_slot(rel: i32, pipe: Pipe) -> u32 {
+    if rel == 2 && pipe.boundaries[0] == 4u { return pipe.junction_slot[0]; }
+    if rel == i32(pipe.cell_count) + 2 && pipe.boundaries[1] == 4u { return pipe.junction_slot[1]; }
+    return NO_SLOT;
+}
+
+///Junction slot of the cell at pipe position rel, if it is an end cell at a junction, else NO_SLOT
+fn end_cell_slot(rel: i32, pipe: Pipe) -> u32 {
+    if rel == 2 && pipe.boundaries[0] == 4u { return pipe.junction_slot[0]; }
+    if rel == i32(pipe.cell_count) + 1 && pipe.boundaries[1] == 4u { return pipe.junction_slot[1]; }
+    return NO_SLOT;
+}
+
+///Density, velocity and pressure of a junction state
+struct JunctionPrim {
+    rho: f32,
+    vel: vec3f,
+    p: f32,
+}
+
+fn junction_prim(q: Junction5) -> JunctionPrim {
+    let vel = q.momentum / q.mass;
+    return JunctionPrim(q.mass, vel, (GAMMA - 1.0) * (q.energy - 0.5 * q.mass * dot(vel, vel)));
+}
+
+///RoeM flux (Kim et al. 2003, as given by Hong & Kim 2011, eq. 40, with h from eq. 40g) across
+///a face with unit normal nrm, from the left state (rl, vl, pl) to the right one
+fn roem_flux(rl: f32, vl: vec3f, pl: f32, rr: f32, vr: vec3f, pr: f32, nrm: vec3f) -> Junction5 {
+    let hl = GAMMA / (GAMMA - 1.0) * pl / rl + 0.5 * dot(vl, vl);
+    let hr = GAMMA / (GAMMA - 1.0) * pr / rr + 0.5 * dot(vr, vr);
+    //Roe averages
+    let sl = sqrt(rl);
+    let sr = sqrt(rr);
+    let r_hat = sl * sr;
+    let v_hat = (sl * vl + sr * vr) / (sl + sr);
+    let h_hat = (sl * hl + sr * hr) / (sl + sr);
+    let a_hat = sqrt((GAMMA - 1.0) * (h_hat - 0.5 * dot(v_hat, v_hat)));
+    let u_hat = dot(nrm, v_hat);
+    let ul = dot(nrm, vl);
+    let ur = dot(nrm, vr);
+    let m = abs(u_hat / a_hat);
+    //wave speed bounds (eq. 40b); b1 - b2 >= 2 a_hat > 0
+    let b1 = max(0.0, max(u_hat + a_hat, ur + a_hat));
+    let b2 = min(0.0, min(u_hat - a_hat, ul - a_hat));
+    //f = g = |M|^h with h = 1 - min(pl/pr, pr/pl) (eqs. 40d, 40g); pow needs m > 0, and |M|^h is 1 at m = 0
+    let h = 1.0 - min(pl / pr, pr / pl);
+    let f_c = select(1.0, pow(m, h), m > 0.0);
+    //B dQ (eq. 40e): the contact and shear part of the Roe dissipation, scaled by f_c
+    let coef = (rr - rl) - f_c * (pr - pl) / (a_hat * a_hat);
+    let b_mass = coef;
+    let b_mom = coef * v_hat + r_hat * ((vr - vl) - nrm * (ur - ul));
+    let b_energy = coef * h_hat + r_hat * (hr - hl);
+    let w = f_c / (1.0 + m); //g_c / (1 + |M|)
+    let k = b1 * b2 / (b1 - b2);
+    let inv = 1.0 / (b1 - b2);
+    return Junction5(
+        (b1 * rl * ul - b2 * rr * ur) * inv + k * ((rr - rl) - w * b_mass),
+        (b1 * rl * hl * ul - b2 * rr * hr * ur) * inv + k * ((rr * hr - rl * hl) - w * b_energy),
+        (b1 * (rl * ul * vl + pl * nrm) - b2 * (rr * ur * vr + pr * nrm)) * inv + k * ((rr * vr - rl * vl) - w * b_mom),
+    );
+}
+
+///3D flux from junction state q_j into the branch at slot, whose end cell holds q_end (conserved,
+///along the pipe). The junction's normal velocity is scaled toward the pipe's by G (Hong & Kim eqs. 35
+///and 37) when the flow leaves the junction into this branch; the paper doesn't say which sound speed
+///G uses, so it is the junction's
+fn branch_flux(q_j: Junction5, q_end: vec3f, slot: u32) -> Junction5 {
+    let b = &junction_defs.junctions[slot / MAX_BRANCHES].branches[slot % MAX_BRANCHES];
+    let nrm = (*b).normal;
+    let j = junction_prim(q_j);
+    let c = decode_conserved(q_end, GAMMA);
+    let vc = (*b).sign * c.y * nrm;
+    let un_j = dot(nrm, j.vel);
+    let un_c = dot(nrm, vc);
+    let d_un = un_c - un_j;
+    let g = select(0.0, min(abs(d_un) / sqrt(GAMMA * j.p / j.rho), 1.0), un_c > 0.0);
+    let vl = (un_c - g * d_un) * nrm + (j.vel - un_j * nrm);
+    return roem_flux(j.rho, vl, j.p, c.x, vc, c.z, nrm);
+}
+
+///The pipe's flux from a branch's 3D flux: mass and energy flip sign at a right end, momentum is the
+///component along the pipe (Hong & Kim eq. 5)
+fn pipe_axis_flux(f: Junction5, slot: u32) -> vec3f {
+    let b = &junction_defs.junctions[slot / MAX_BRANCHES].branches[slot % MAX_BRANCHES];
+    let sign = (*b).sign;
+    return vec3f(sign * f.mass, dot((*b).normal, f.momentum), sign * f.energy);
+}
+
+fn scale5(a: Junction5, k: f32) -> Junction5 {
+    return Junction5(a.mass * k, a.energy * k, a.momentum * k);
+}
+
+fn add5(a: Junction5, b: Junction5) -> Junction5 {
+    return Junction5(a.mass + b.mass, a.energy + b.energy, a.momentum + b.momentum);
+}
+
+///q + dt dQ/dt for junction j, from the sum over branches of area * flux:
+///V dQ/dt = -(sum - p (0, S, 0)) (Hong & Kim eqs. 9-11), with p the junction's pressure in q
+fn junction_euler(j: u32, q: Junction5, flux_sum: Junction5, dt: f32) -> Junction5 {
+    let def = &junction_defs.junctions[j];
+    let p = junction_prim(q).p;
+    let k = -dt / (*def).volume;
+    return Junction5(
+        q.mass + k * flux_sum.mass,
+        q.energy + k * flux_sum.energy,
+        q.momentum + k * (flux_sum.momentum - p * (*def).wall),
+    );
+}
+
+///Q1 = Q^n + dt R(Q^n, F1) of junction j, from the stored F1. rk_stage_12 and junction_stage_23 both
+///call this, so they get the same Q1
+fn junction_stage_1(j: u32, dt: f32) -> Junction5 {
+    let def = &junction_defs.junctions[j];
+    var sum = Junction5(0.0, 0.0, vec3f(0.0));
+    for (var k = 0u; k < (*def).branch_count; k++) {
+        sum = add5(sum, scale5(junctions[j].branches[k].f1, (*def).branches[k].area));
+    }
+    return junction_euler(j, junctions[j].state, sum, dt);
+}
+
+///Junction end cell with new state q_end at slot, beside a junction whose state is q_j: makes and
+///stores the next step's F1, and returns the junction's dt key for this branch,
+///courant * 2V / (n s (|v| + a)) (not from the paper: the junction cell's own CFL limit, with the
+///branch's area over (n/2) as its face). Raises errors 3 and 4 for a nonphysical junction state
+fn junction_end_cell(slot: u32, q_j: Junction5, q_end: vec3f) -> u32 {
+    let j = slot / MAX_BRANCHES;
+    let k = slot % MAX_BRANCHES;
+    junctions[j].branches[k].f1 = branch_flux(q_j, q_end, slot);
+    let prim = junction_prim(q_j);
+    if !(prim.rho > 0.0) {
+        raise_error(3);
+        return 0xFFFFFFFFu;
+    } else if !(prim.p > 0.0) {
+        raise_error(4);
+        return 0xFFFFFFFFu;
+    }
+    let def = &junction_defs.junctions[j];
+    let dt = params.courant * 2.0 * (*def).volume
+        / (f32((*def).branch_count) * (*def).branches[k].area * (length(prim.vel) + sqrt(GAMMA * prim.p / prim.rho)));
+    if dt != dt {
+        raise_error(2);
+        return 0xFFFFFFFFu;
+    }
+    return dt_key(dt);
+}
+
+///Stages 2 and 3 of each junction, between the Runge-Kutta passes: one workgroup per junction and one
+///thread per branch. Q2 = 3/4 Q^n + 1/4 (Q1 + dt R(Q1, F2)) from the F2 rk_stage_12 stored, then each
+///branch's F3 = flux(Q2, its end cell's u2 in states2), then
+///Q^(n+1) = Q^n + 2/3 (Q2 + dt R(Q2, F3) - Q^n), the same form as the pipes'
+@compute @workgroup_size(16)
+fn junction_stage_23(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    if lid.x == 0 { shared_dt = partials[0]; }
+    let dt = workgroupUniformLoad(&shared_dt);
+    if dt == 0.0 { return; }
+    let j = wid.x;
+    let def = &junction_defs.junctions[j];
+    let n = (*def).branch_count;
+    let k = lid.x;
+
+    if k == 0u {
+        let q1 = junction_stage_1(j, dt);
+        var sum = Junction5(0.0, 0.0, vec3f(0.0));
+        for (var b = 0u; b < n; b++) {
+            sum = add5(sum, scale5(junctions[j].branches[b].f2, (*def).branches[b].area));
+        }
+        junction_q2 = add5(scale5(junctions[j].state, 0.75), scale5(junction_euler(j, q1, sum, dt), 0.25));
+    }
+    workgroupBarrier();
+
+    let q2 = junction_q2;
+    if k < n {
+        let slot = j * MAX_BRANCHES + k;
+        let f3 = branch_flux(q2, load_q((*def).branches[k].end_cell, false), slot);
+        junctions[j].branches[k].f3 = f3;
+        branch_terms[k] = scale5(f3, (*def).branches[k].area);
+    }
+    workgroupBarrier();
+
+    if k == 0u {
+        var sum = Junction5(0.0, 0.0, vec3f(0.0));
+        for (var b = 0u; b < n; b++) {
+            sum = add5(sum, branch_terms[b]);
+        }
+        let q_n = junctions[j].state;
+        let q3 = junction_euler(j, q2, sum, dt);
+        //as in stage_3_cell: Q^n + 2/3 (... - Q^n), so 2/3's rounding doesn't scale the state
+        junctions[j].state = add5(q_n, scale5(add5(q3, scale5(q_n, -1.0)), 2.0 / 3.0));
+    }
 }
 
 ///Wall temperature (high, low) at the start of the step, from the copy rk_stage_12 makes in states2
